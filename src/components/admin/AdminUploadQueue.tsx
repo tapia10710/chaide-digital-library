@@ -3,6 +3,8 @@ import { Upload, X, FileText, CheckCircle2, AlertCircle } from 'lucide-react';
 import { useStore } from '../../store/useStore';
 import { cn, startsWithSafe, getSafeUrl } from '../../lib/utils';
 import { FALLBACK_CATEGORY_NAME, findFallbackCategory } from '../../lib/categoryStructure';
+import ReplacementPicker from './ReplacementPicker';
+import { belongsToReplacementCategory, replacementCategoryFor } from '../../lib/replacementSelection';
 
 interface PendingFile {
   id: string;
@@ -10,6 +12,7 @@ interface PendingFile {
   url?: string;
   docId?: string;
   replaceTargetId?: string; // ID of the document to be replaced
+  replaceCategoryFilter?: string;
   type: 'upload' | 'url' | 'embed';
   title: string;
   size?: number;
@@ -21,6 +24,14 @@ interface PendingFile {
   xhr?: XMLHttpRequest;
   finalPdfUrl?: string;
   downloadUrl?: string;
+}
+
+function checkQueuedTarget(item: PendingFile) {
+  if (!item.replaceTargetId) return;
+  const target = useStore.getState().documents.find(doc => doc.id === item.replaceTargetId);
+  if (!target || !belongsToReplacementCategory(target.category, item.replaceCategoryFilter || '')) {
+    throw new Error('El catálogo ya no está en la categoría elegida. Quita este reemplazo de la cola y selecciona el destino de nuevo.');
+  }
 }
 
 function UploadProgressBar({ status }: { status: PendingFile['status'] }) {
@@ -119,7 +130,7 @@ function UploadProgressBar({ status }: { status: PendingFile['status'] }) {
 }
 
 export default function AdminUploadQueue({ initialReplaceDocId }: { initialReplaceDocId?: string }) {
-  const { fetchDocuments, categories, documents } = useStore();
+  const { fetchDocuments, categories, documents, isLoadingDocs } = useStore();
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [queue, setQueue] = useState<PendingFile[]>([]);
   const [globalCategory, setGlobalCategory] = useState(
@@ -130,16 +141,28 @@ export default function AdminUploadQueue({ initialReplaceDocId }: { initialRepla
   
   // Custom states for replacement mode
   const [mode, setMode] = useState<'new' | 'replace'>('new');
+  const [categoryFilter, setCategoryFilter] = useState('');
   const [replaceTargetId, setReplaceTargetId] = useState<string>('');
+  const appliedShortcut = useRef('');
+  const replaceableDocuments = documents.filter(doc => doc.status === 'ready' || doc.id === initialReplaceDocId);
+  const selectedTargetDoc = replaceableDocuments.find(doc =>
+    doc.id === replaceTargetId && belongsToReplacementCategory(doc.category, categoryFilter));
 
   useEffect(() => {
-    if (initialReplaceDocId) {
-        setMode('replace');
-        setReplaceTargetId(initialReplaceDocId);
-        // Scroll to the upload manager
-        window.scrollTo({ top: 0, behavior: 'smooth' });
-    }
-  }, [initialReplaceDocId]);
+    if (!initialReplaceDocId) { appliedShortcut.current = ''; return; }
+    if (appliedShortcut.current === initialReplaceDocId) return;
+    const doc = documents.find(item => item.id === initialReplaceDocId);
+    if (!doc) return;
+    appliedShortcut.current = doc.id;
+    setMode('replace');
+    setCategoryFilter(replacementCategoryFor(doc.category));
+    setReplaceTargetId(doc.id);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, [initialReplaceDocId, documents]);
+
+  useEffect(() => {
+    if (!isLoadingDocs && replaceTargetId && !selectedTargetDoc) setReplaceTargetId('');
+  }, [isLoadingDocs, replaceTargetId, selectedTargetDoc]);
 
   useEffect(() => {
     const fallback = findFallbackCategory(categories);
@@ -149,16 +172,25 @@ export default function AdminUploadQueue({ initialReplaceDocId }: { initialRepla
   }, [categories, globalCategory]);
 
   const hUploadClick = () => {
-    if (mode === 'replace' && !replaceTargetId) {
-        alert("Por favor, selecciona primero el documento que deseas reemplazar.");
+    if (mode === 'replace' && !selectedTargetDoc) {
+        alert("Selecciona primero la categoría y el catálogo que deseas reemplazar.");
         return;
     }
     fileInputRef.current?.click();
   };
 
-  const selectedTargetDoc = documents.find(d => d.id === replaceTargetId);
+  const changeMode = (next: 'new' | 'replace') => {
+    if (mode === next) return;
+    setMode(next);
+    setCategoryFilter('');
+    setReplaceTargetId('');
+  };
 
   const handleFiles = (files: FileList | File[]) => {
+    if (mode === 'replace' && !selectedTargetDoc) {
+      alert('Selecciona primero la categoría y el catálogo que deseas reemplazar.');
+      return;
+    }
     const arrFiles = Array.from(files);
     const newFiles = arrFiles.filter(f => f.type === 'application/pdf' || f.name.toLowerCase().endsWith('.pdf'));
     
@@ -191,8 +223,9 @@ export default function AdminUploadQueue({ initialReplaceDocId }: { initialRepla
       type: 'upload',
       title: mode === 'replace' && selectedTargetDoc ? selectedTargetDoc.title : f.name.replace('.pdf', ''),
       replaceTargetId: mode === 'replace' ? replaceTargetId : undefined,
+      replaceCategoryFilter: mode === 'replace' ? categoryFilter : undefined,
       size: f.size,
-      category: mode === 'replace' && selectedTargetDoc ? selectedTargetDoc.category : globalCategory,
+      category: mode === 'replace' && selectedTargetDoc ? selectedTargetDoc.category?.trim() || 'Sin categoría' : globalCategory,
       visibility: mode === 'replace' && selectedTargetDoc ? selectedTargetDoc.visibility || 'public' : globalVisibility,
       status: 'pending',
       progress: 0
@@ -201,10 +234,7 @@ export default function AdminUploadQueue({ initialReplaceDocId }: { initialRepla
     setQueue(prev => [...prev, ...newPending]);
     
     // Reset replace state after adding to queue to avoid confusion if adding more later
-    if (mode === 'replace') {
-        setReplaceTargetId('');
-        setMode('new');
-    }
+    if (mode === 'replace' && newPending.length) changeMode('new');
   };
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -258,6 +288,7 @@ export default function AdminUploadQueue({ initialReplaceDocId }: { initialRepla
     setQueue(prev => prev.map(i => i.id === id ? { ...i, status: 'uploading', progress: 0 } : i));
 
     try {
+      checkQueuedTarget(item);
       const CHUNK_SIZE = 1 * 1024 * 1024; // 1 MB chunks for better iframe stability
       const totalChunks = Math.ceil(item.file.size / CHUNK_SIZE);
       const uploadId = `upload-${Date.now()}-${Math.random().toString(36).substring(7)}`;
@@ -443,6 +474,7 @@ export default function AdminUploadQueue({ initialReplaceDocId }: { initialRepla
 
     try {
       if (item.replaceTargetId) {
+        checkQueuedTarget(item);
         const swapRes = await fetch(`/api/documents/${item.replaceTargetId}/swap`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -570,7 +602,7 @@ export default function AdminUploadQueue({ initialReplaceDocId }: { initialRepla
         {/* Mode Selector */}
         <div className="flex bg-white/5 p-1 rounded-xl w-fit border border-white/10">
           <button 
-            onClick={() => setMode('new')}
+            onClick={() => changeMode('new')}
             className={cn(
               "px-6 py-2 rounded-lg text-sm font-bold transition-all flex items-center gap-2",
               mode === 'new' ? "bg-white text-black shadow-lg" : "text-gray-400 hover:text-white"
@@ -579,7 +611,7 @@ export default function AdminUploadQueue({ initialReplaceDocId }: { initialRepla
             Nueva publicación
           </button>
           <button 
-            onClick={() => setMode('replace')}
+            onClick={() => changeMode('replace')}
             className={cn(
               "px-6 py-2 rounded-lg text-sm font-bold transition-all flex items-center gap-2",
               mode === 'replace' ? "bg-white text-black shadow-lg" : "text-gray-400 hover:text-white"
@@ -591,23 +623,15 @@ export default function AdminUploadQueue({ initialReplaceDocId }: { initialRepla
 
         {mode === 'replace' && (
           <div className="space-y-4 animate-in fade-in slide-in-from-top-2 duration-300">
-             <div className="flex flex-col gap-2">
-                <label className="text-xs font-bold text-gray-400 uppercase tracking-wider">
-                  Selecciona el documento que deseas reemplazar
-                </label>
-                <select 
-                  value={replaceTargetId}
-                  onChange={(e) => setReplaceTargetId(e.target.value)}
-                  className="bg-[#0B0F19] border border-white/10 rounded-xl px-4 py-3 text-sm focus:outline-none focus:border-blue-500 appearance-none cursor-pointer"
-                >
-                  <option value="">-- Seleccionar documento --</option>
-                  {documents.filter(d => d.status === 'ready').map(doc => (
-                    <option key={doc.id} value={doc.id}>
-                      {doc.title} ({doc.category})
-                    </option>
-                  ))}
-                </select>
-             </div>
+             <ReplacementPicker
+               documents={replaceableDocuments}
+               categoryNames={categories.filter(item => item.active !== false).map(item => item.name)}
+               categoryFilter={categoryFilter}
+               targetId={selectedTargetDoc?.id || ''}
+               onCategoryChange={value => { setCategoryFilter(value); setReplaceTargetId(''); }}
+               onTargetChange={setReplaceTargetId}
+               disabled={isLoadingDocs}
+             />
 
              {selectedTargetDoc && (
                 <div className="bg-white/5 border border-white/10 rounded-2xl p-4 flex gap-4">
@@ -623,10 +647,10 @@ export default function AdminUploadQueue({ initialReplaceDocId }: { initialRepla
                             <span className="text-gray-500">Páginas:</span> {selectedTargetDoc.pageCount}
                          </div>
                          <div className="flex items-center gap-1">
-                            <span className="text-gray-500">Categoría:</span> {selectedTargetDoc.category}
+                            <span className="text-gray-500">Categoría:</span> {selectedTargetDoc.category || 'Sin categoría'}
                          </div>
                          <div className="flex items-center gap-1">
-                            <span className="text-gray-500">Estado:</span> <span className="text-emerald-400">Publicado</span>
+                            <span className="text-gray-500">Estado:</span> {selectedTargetDoc.status === 'ready' && selectedTargetDoc.visibility !== 'private' && selectedTargetDoc.isActive !== false ? 'Publicado' : 'No publicado'}
                          </div>
                           <div className="flex items-center gap-1">
                             <span className="text-gray-500">Fuente:</span> {selectedTargetDoc.sourceType || 'upload'}
@@ -646,7 +670,7 @@ export default function AdminUploadQueue({ initialReplaceDocId }: { initialRepla
         className={cn(
             "border-2 border-dashed rounded-xl p-8 flex flex-col items-center justify-center text-center transition-colors cursor-pointer mb-6",
             isDragging ? 'border-blue-500 bg-blue-500/10' : 'border-white/10 hover:border-white/30 truncate bg-white/[0.01]',
-            mode === 'replace' && !replaceTargetId && 'opacity-50 cursor-not-allowed grayscale pointer-events-none'
+            mode === 'replace' && !selectedTargetDoc && 'opacity-50 cursor-not-allowed grayscale'
         )}
         onClick={hUploadClick}
       >
@@ -663,7 +687,8 @@ export default function AdminUploadQueue({ initialReplaceDocId }: { initialRepla
           type="file" 
           accept="application/pdf"
           multiple={mode === 'new'}
-          ref={fileInputRef} 
+          ref={fileInputRef}
+          disabled={mode === 'replace' && !selectedTargetDoc}
           className="hidden" 
           onChange={handleFileChange}
           onClick={(e) => e.stopPropagation()}

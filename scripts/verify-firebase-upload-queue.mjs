@@ -31,6 +31,8 @@ const store = {
   addDocument(value) { saved.push(value); }, async fetchDocuments() {},
 };
 const imports = {
+  './ReplacementPicker': { default: () => null },
+  '../../lib/replacementSelection': {},
   react: { ...react, default: react },
   'react/jsx-runtime': { jsx: (type, props) => ({ type, props }), jsxs: (type, props) => ({ type, props }) },
   'lucide-react': {},

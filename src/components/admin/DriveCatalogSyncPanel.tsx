@@ -22,6 +22,8 @@ import { publishPreparedFirebasePdf } from '../../lib/firebaseCatalogPublication
 import type { DocumentDef } from '../../lib/mockData';
 import { useStore } from '../../store/useStore';
 import { FALLBACK_CATEGORY_NAME, findFallbackCategory } from '../../lib/categoryStructure';
+import { belongsToReplacementCategory, UNCATEGORIZED_FILTER } from '../../lib/replacementSelection';
+import ReplacementPicker from './ReplacementPicker';
 
 type ImportMode = 'new' | 'replace';
 
@@ -29,6 +31,7 @@ interface FilePlan {
   selected: boolean;
   mode: ImportMode;
   category: string;
+  categoryFilter: string;
   replaceTargetId: string;
 }
 
@@ -38,13 +41,20 @@ function loadSavedPlans(): Record<string, FilePlan> {
   try {
     const parsed = JSON.parse(localStorage.getItem(SAVED_PLANS_KEY) || '{}');
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
-    return Object.fromEntries(Object.entries(parsed).filter(([, value]) => {
+    const result: Record<string, FilePlan> = {};
+    for (const [id, value] of Object.entries(parsed)) {
+      if (!value || typeof value !== 'object') continue;
       const plan = value as Partial<FilePlan>;
-      return typeof plan.selected === 'boolean' &&
-        (plan.mode === 'new' || plan.mode === 'replace') &&
-        typeof plan.category === 'string' &&
-        typeof plan.replaceTargetId === 'string';
-    })) as Record<string, FilePlan>;
+      if (typeof plan.selected !== 'boolean' || (plan.mode !== 'new' && plan.mode !== 'replace') ||
+          typeof plan.category !== 'string' || typeof plan.replaceTargetId !== 'string') continue;
+      // Older plans could silently select the first document. Never restore that target.
+      const categoryFilter = typeof plan.categoryFilter === 'string' ? plan.categoryFilter : '';
+      result[id] = {
+        selected: plan.selected, mode: plan.mode, category: plan.category, categoryFilter,
+        replaceTargetId: plan.mode === 'replace' && categoryFilter ? plan.replaceTargetId : '',
+      };
+    }
+    return result;
   } catch {
     return {};
   }
@@ -139,9 +149,23 @@ function defaultPlan(file: DriveCatalogFile, documents: DocumentDef[], categoryN
   return {
     selected: false,
     mode: duplicate ? 'replace' : 'new',
-    category: duplicate?.category || inferCategory(file.fileName, categoryNames),
-    replaceTargetId: duplicate?.id || '',
+    category: duplicate ? '' : inferCategory(file.fileName, categoryNames),
+    categoryFilter: '',
+    replaceTargetId: '',
   };
+}
+
+function findReplaceTarget(plan: FilePlan, documents: DocumentDef[]) {
+  if (!plan.categoryFilter || !plan.replaceTargetId) return undefined;
+  return documents.find((doc) => doc.id === plan.replaceTargetId &&
+    belongsToReplacementCategory(doc.category, plan.categoryFilter));
+}
+
+function canProcessPlan(plan: FilePlan | undefined, documents: DocumentDef[]) {
+  if (!plan) return false;
+  if (plan.mode === 'new') return Boolean(plan.category);
+  const target = findReplaceTarget(plan, documents);
+  return Boolean(target && (plan.category || plan.categoryFilter === UNCATEGORIZED_FILTER));
 }
 
 export default function DriveCatalogSyncPanel() {
@@ -193,6 +217,7 @@ export default function DriveCatalogSyncPanel() {
     [plans, selectableFiles],
   );
   const allSelected = selectableFiles.length > 0 && selectedFiles.length === selectableFiles.length;
+  const incomplete = selectedFiles.find((file) => !canProcessPlan(plans[file.fileId], documents));
 
   useEffect(() => {
     if (!isBatchProcessing && !busyFileId) return undefined;
@@ -224,13 +249,23 @@ export default function DriveCatalogSyncPanel() {
         available.forEach((file) => {
           const fallback = defaultPlan(file, documents, categoryNames);
           const saved = current[file.fileId];
-          const validTarget = saved?.mode !== 'replace' || documents.some((doc) => doc.id === saved.replaceTargetId);
-          next[file.fileId] = saved && validTarget
-            ? {
-                ...saved,
-                category: categoryNames.includes(saved.category) ? saved.category : fallback.category,
-              }
-            : fallback;
+          if (!saved) {
+            next[file.fileId] = fallback;
+          } else if (saved.mode === 'replace') {
+            const target = findReplaceTarget(saved, documents);
+            next[file.fileId] = {
+              ...saved,
+              replaceTargetId: target?.id || '',
+              category: target
+                ? (categoryNames.includes(saved.category) ? saved.category : target.category || '')
+                : '',
+            };
+          } else {
+            next[file.fileId] = {
+              ...saved, category: categoryNames.includes(saved.category)
+                ? saved.category : inferCategory(file.fileName, categoryNames),
+            };
+          }
         });
         return next;
       });
@@ -269,22 +304,22 @@ export default function DriveCatalogSyncPanel() {
   };
 
   const changeMode = (file: DriveCatalogFile, mode: ImportMode) => {
-    const duplicate = matchingDocument(file, documents);
-    const fallbackTarget = duplicate || documents.find((document) => document.status !== 'processing');
     updatePlan(file, {
       mode,
-      replaceTargetId: mode === 'replace' ? (duplicate?.id || fallbackTarget?.id || '') : '',
+      replaceTargetId: '',
+      categoryFilter: '',
       category: mode === 'replace'
-        ? (duplicate?.category || fallbackTarget?.category || plans[file.fileId]?.category || '')
+        ? ''
         : (plans[file.fileId]?.category || inferCategory(file.fileName, categoryNames)),
     });
   };
 
   const changeReplaceTarget = (file: DriveCatalogFile, targetId: string) => {
-    const target = documents.find((document) => document.id === targetId);
+    const plan = plans[file.fileId];
+    const target = plan && findReplaceTarget({ ...plan, replaceTargetId: targetId }, documents);
     updatePlan(file, {
-      replaceTargetId: targetId,
-      category: target?.category || plans[file.fileId]?.category || '',
+      replaceTargetId: target?.id || '',
+      category: target?.category || '',
     });
   };
 
@@ -333,13 +368,11 @@ export default function DriveCatalogSyncPanel() {
 
   const processSelected = async () => {
     const queue = selectedFiles.map((file) => ({ file, plan: plans[file.fileId] }));
-    if (queue.length === 0 || isBatchProcessing) {
+    if (queue.length === 0 || isBatchProcessing || isLoading || busyFileId || loadError) {
       setMessage('Selecciona al menos un PDF para agregarlo a la web.');
       return;
     }
-    const invalid = queue.find(({ plan }) => (
-      !plan?.category || (plan.mode === 'replace' && !documents.some((doc) => doc.id === plan.replaceTargetId))
-    ));
+    const invalid = queue.find(({ plan }) => !canProcessPlan(plan, useStore.getState().documents));
     if (invalid) {
       setMessage(`Completa la categoría y la operación de “${invalid.file.fileName}”.`);
       return;
@@ -365,7 +398,7 @@ export default function DriveCatalogSyncPanel() {
     for (let index = 0; index < queue.length; index += 1) {
       const { file, plan } = queue[index];
       const target = plan.mode === 'replace'
-        ? documents.find((document) => document.id === plan.replaceTargetId)
+        ? findReplaceTarget(plan, useStore.getState().documents)
         : undefined;
       const position = `${index + 1}/${queue.length}`;
       const generatedTitle = suggestedTitle(file.fileName);
@@ -374,6 +407,7 @@ export default function DriveCatalogSyncPanel() {
       let publicationCommitted = false;
       setBusyFileId(file.fileId);
       try {
+        if (plan.mode === 'replace' && !target) throw new Error('El catálogo cambió de categoría o ya no existe; vuelve a seleccionarlo.');
         setMessage(`${position} · Descargando “${file.fileName}”…`);
         const pdf = await downloadFileFromDrive(file.fileId, file.fileName, (progress) => {
           setMessage(`${position} · Descargando “${file.fileName}”… ${progress}%`);
@@ -414,6 +448,9 @@ export default function DriveCatalogSyncPanel() {
           priority: target?.priority ?? 5,
           indexItems: prepared.indexItems,
         };
+        if (plan.mode === 'replace' && !findReplaceTarget(plan, useStore.getState().documents)) {
+          throw new Error('El catálogo cambió de categoría o ya no existe; vuelve a seleccionarlo.');
+        }
         const publication = await publishPreparedFirebasePdf(id, prepared, value, (stage, progress) => {
           setMessage(`${position} · ${stage}${progress === undefined ? '' : `… ${progress}%`}`);
         });
@@ -558,6 +595,7 @@ export default function DriveCatalogSyncPanel() {
                         (identityCounts.get(catalogIdentity(file.fileName)) || 0) > 1;
                       const repeated = exactPublishedCopy || exactDriveCopy || sameCatalogName;
                       const isBusy = busyFileId === file.fileId;
+                      const target = plan.mode === 'replace' ? findReplaceTarget(plan, documents) : undefined;
                       return (
                         <article
                           key={file.fileId}
@@ -601,38 +639,56 @@ export default function DriveCatalogSyncPanel() {
                               </select>
                             </label>
 
-                            <label className="block text-xs text-gray-400">
-                              Categoría
-                              <select
-                                value={plan.category}
-                                onChange={(event) => updatePlan(file, { category: event.target.value })}
-                                disabled={isBatchProcessing}
-                                aria-label={`Categoría para ${file.fileName}`}
-                                className="mt-1.5 w-full rounded-xl border border-white/10 bg-[#0B0F19] px-3 py-2.5 text-sm text-white outline-none focus:border-blue-500 disabled:opacity-40"
-                              >
-                                <option value="">Elegir categoría</option>
-                                {categoryNames.map((name) => <option key={name} value={name}>{name}</option>)}
-                              </select>
-                            </label>
-
                             {plan.mode === 'replace' ? (
-                              <label className="block text-xs text-gray-400">
-                                Catálogo que se reemplazará
-                                <select
-                                  value={plan.replaceTargetId}
-                                  onChange={(event) => changeReplaceTarget(file, event.target.value)}
+                              <div className="min-w-0 space-y-3 xl:col-span-2">
+                                <ReplacementPicker
+                                  documents={documents}
+                                  categoryNames={categoryNames}
+                                  categoryFilter={plan.categoryFilter}
+                                  targetId={target?.id || ''}
+                                  onCategoryChange={(categoryFilter) => updatePlan(file, {
+                                    categoryFilter, replaceTargetId: '', category: '',
+                                  })}
+                                  onTargetChange={(id) => changeReplaceTarget(file, id)}
                                   disabled={isBatchProcessing}
-                                  aria-label={`Catálogo que reemplazará ${file.fileName}`}
-                                  className="mt-1.5 w-full rounded-xl border border-white/10 bg-[#0B0F19] px-3 py-2.5 text-sm text-white outline-none focus:border-blue-500 disabled:opacity-40"
-                                >
-                                  <option value="">Elegir catálogo</option>
-                                  {documents.map((document) => <option key={document.id} value={document.id}>{document.title}</option>)}
-                                </select>
-                              </label>
-                            ) : (
-                              <div className="flex min-h-[66px] items-end text-xs text-gray-500">
-                                Se creará un catálogo nuevo
+                                />
+                                {target && (
+                                  <label className="block text-xs text-gray-400">
+                                    Categoría de publicación
+                                    <select
+                                      value={plan.category}
+                                      onChange={(event) => updatePlan(file, { category: event.target.value })}
+                                      disabled={isBatchProcessing}
+                                      aria-label={`Categoría de publicación para ${file.fileName}`}
+                                      className="mt-1.5 w-full rounded-xl border border-white/10 bg-[#0B0F19] px-3 py-2.5 text-sm text-white outline-none focus:border-blue-500 disabled:opacity-40"
+                                    >
+                                      {!categoryNames.includes(target.category) && (
+                                        <option value={target.category || ''}>{target.category || 'Sin categoría'}</option>
+                                      )}
+                                      {categoryNames.map((name) => <option key={name} value={name}>{name}</option>)}
+                                    </select>
+                                  </label>
+                                )}
                               </div>
+                            ) : (
+                              <>
+                                <label className="block text-xs text-gray-400">
+                                  Categoría
+                                  <select
+                                    value={plan.category}
+                                    onChange={(event) => updatePlan(file, { category: event.target.value })}
+                                    disabled={isBatchProcessing}
+                                    aria-label={`Categoría para ${file.fileName}`}
+                                    className="mt-1.5 w-full rounded-xl border border-white/10 bg-[#0B0F19] px-3 py-2.5 text-sm text-white outline-none focus:border-blue-500 disabled:opacity-40"
+                                  >
+                                    <option value="">Elegir categoría</option>
+                                    {categoryNames.map((name) => <option key={name} value={name}>{name}</option>)}
+                                  </select>
+                                </label>
+                                <div className="flex min-h-[66px] items-end text-xs text-gray-500">
+                                  Se creará un catálogo nuevo
+                                </div>
+                              </>
                             )}
 
                             <div className="flex justify-end gap-1">
@@ -665,7 +721,7 @@ export default function DriveCatalogSyncPanel() {
                 <button
                   type="button"
                   onClick={() => void processSelected()}
-                  disabled={selectedFiles.length === 0 || isBatchProcessing}
+                  disabled={selectedFiles.length === 0 || Boolean(incomplete) || isBatchProcessing || isLoading || Boolean(busyFileId || loadError)}
                   className="flex min-h-12 items-center justify-center gap-2 rounded-xl bg-blue-600 px-5 py-3 text-sm font-semibold transition-[background-color,transform] duration-150 hover:bg-blue-500 active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-40"
                 >
                   <CloudDownload className={`h-4 w-4 ${isBatchProcessing ? 'animate-pulse' : ''}`} />
@@ -679,6 +735,8 @@ export default function DriveCatalogSyncPanel() {
             </div>
 
             <footer className="border-t border-white/10 bg-black/20 px-5 py-3 text-xs text-gray-300" aria-live="polite">
+              {!loadError && !busyFileId && !isLoading && !isBatchProcessing && incomplete &&
+                <p>Completa la categoría y la selección de «{incomplete.fileName}» para procesar la lista.</p>}
               {message || 'Configura y selecciona los PDFs que deseas procesar.'}
             </footer>
           </section>

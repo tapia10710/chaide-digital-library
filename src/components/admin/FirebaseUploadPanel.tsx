@@ -10,6 +10,8 @@ import { publishPreparedFirebasePdf } from '../../lib/firebaseCatalogPublication
 import { useStore } from '../../store/useStore';
 import { findFallbackCategory } from '../../lib/categoryStructure';
 import { supportsHighQuality } from '../../lib/catalogQuality';
+import ReplacementPicker from './ReplacementPicker';
+import { belongsToReplacementCategory, replacementCategoryFor } from '../../lib/replacementSelection';
 
 type UploadJob = {
   id: string;
@@ -43,17 +45,14 @@ export default function FirebaseUploadPanel({
   const [mode, setMode] = useState<'new' | 'replace'>(
     initialReplaceDocId ? 'replace' : 'new',
   );
-  const [replaceTargetId, setReplaceTargetId] = useState(initialReplaceDocId || '');
-  const replaceableDocuments = useMemo(
-    () => [...documents].sort((left, right) =>
-      left.title.localeCompare(right.title, 'es', { sensitivity: 'base' })),
-    [documents],
-  );
+  const [categoryFilter, setCategoryFilter] = useState('');
+  const [replaceTargetId, setReplaceTargetId] = useState('');
+  const appliedShortcut = useRef('');
   const replaceDocument = useMemo(
     () => mode === 'replace'
-      ? documents.find((item) => item.id === replaceTargetId)
+      ? documents.find((item) => item.id === replaceTargetId && belongsToReplacementCategory(item.category, categoryFilter))
       : undefined,
-    [documents, mode, replaceTargetId],
+    [documents, mode, replaceTargetId, categoryFilter],
   );
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
@@ -75,19 +74,35 @@ export default function FirebaseUploadPanel({
   const [message, setMessage] = useState('');
   const missingRequirements = useMemo(() => {
     const missing: string[] = [];
-    if (mode === 'replace' && !replaceDocument) missing.push('catálogo que se reemplazará');
+    if (mode === 'replace' && !categoryFilter) missing.push('categoría del catálogo que se reemplazará');
+    else if (mode === 'replace' && !replaceDocument) missing.push('catálogo que se reemplazará');
     if (!pdf) missing.push('seleccionar el PDF');
     if (title.trim().length < 3) missing.push('título');
     if (description.trim().length < 10) missing.push('descripción');
     if (!category) missing.push('categoría');
     return missing;
-  }, [mode, replaceDocument, pdf, title, description, category]);
+  }, [mode, categoryFilter, replaceDocument, pdf, title, description, category]);
 
   useEffect(() => {
-    if (!initialReplaceDocId) return;
+    if (!initialReplaceDocId) { appliedShortcut.current = ''; return; }
+    if (appliedShortcut.current === initialReplaceDocId) return;
+    const target = documents.find(item => item.id === initialReplaceDocId);
+    if (!target) return;
+    appliedShortcut.current = target.id;
     setMode('replace');
-    setReplaceTargetId(initialReplaceDocId);
-  }, [initialReplaceDocId]);
+    setCategoryFilter(replacementCategoryFor(target.category));
+    setReplaceTargetId(target.id);
+  }, [initialReplaceDocId, documents]);
+
+  useEffect(() => {
+    if (mode === 'replace' && replaceTargetId && !isLoadingDocs && !replaceDocument) {
+      setReplaceTargetId('');
+      setPdf(null);
+      setAdditionalPdfs([]);
+      setCover(null);
+      setMessage('Este catálogo ya no está en la categoría elegida. Selecciona otro.');
+    }
+  }, [isLoadingDocs, mode, replaceDocument, replaceTargetId]);
 
   useEffect(() => {
     if (!replaceDocument) return;
@@ -96,7 +111,7 @@ export default function FirebaseUploadPanel({
     setCover(null);
     setTitle(replaceDocument.title);
     setDescription(replaceDocument.description || '');
-    setCategory(replaceDocument.category || '');
+    setCategory(replaceDocument.category?.trim() || 'Sin categoría');
     setHighQuality(replaceDocument.highQuality === true);
     setTags((replaceDocument.tags || []).join(', '));
     setPublishNow(replaceDocument.visibility !== 'private' && replaceDocument.isActive !== false);
@@ -134,6 +149,7 @@ export default function FirebaseUploadPanel({
   const reset = () => {
     clearFormFields();
     setMode('new');
+    setCategoryFilter('');
     setReplaceTargetId('');
   };
 
@@ -141,10 +157,11 @@ export default function FirebaseUploadPanel({
     if (isUploading || nextMode === mode) return;
     clearFormFields();
     setMode(nextMode);
+    setCategoryFilter('');
     setReplaceTargetId('');
     setMessage(
       nextMode === 'replace'
-        ? 'Selecciona el catálogo cuyo PDF deseas reemplazar.'
+        ? 'Elige primero una categoría y después el catálogo que deseas reemplazar.'
         : 'Selecciona un PDF para crear un catálogo nuevo.',
     );
   };
@@ -160,10 +177,17 @@ export default function FirebaseUploadPanel({
     );
   };
 
+  const changeCategoryFilter = (value: string) => {
+    clearFormFields();
+    setCategoryFilter(value);
+    setReplaceTargetId('');
+    setMessage(value ? 'Selecciona el catálogo que deseas reemplazar.' : 'Elige primero una categoría.');
+  };
+
   const submit = async (event: React.FormEvent) => {
     event.preventDefault();
     if (mode === 'replace' && !replaceDocument) {
-      setMessage('Selecciona primero el catálogo que deseas reemplazar.');
+      setMessage(categoryFilter ? 'Selecciona el catálogo que deseas reemplazar.' : 'Elige primero una categoría.');
       return;
     }
     if (!pdf) {
@@ -218,6 +242,13 @@ export default function FirebaseUploadPanel({
     let newCoverFileId = '';
     let publicationCommitted = false;
     try {
+      if (replaceDocument) {
+        const current = useStore.getState().documents.find(item => item.id === replaceDocument.id);
+        if (!current || !belongsToReplacementCategory(current.category, replacementCategoryFor(replaceDocument.category)) ||
+            current.fileUrl !== replaceDocument.fileUrl || current.driveFileId !== replaceDocument.driveFileId) {
+          throw new Error('El catálogo cambió o dejó de estar disponible. Quita este reemplazo de la cola y selecciona el destino de nuevo.');
+        }
+      }
       const id = replaceDocument?.id || `doc-${job.id}`;
       setMessage('Procesando el PDF y copiándolo a Drive en paralelo…');
       let preparationProgress = 0;
@@ -399,7 +430,9 @@ export default function FirebaseUploadPanel({
       </div>
 
       <div className="mb-5 rounded-2xl border border-blue-400/20 bg-blue-500/[0.07] p-4">
-        <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+        <div className={mode === 'replace'
+          ? 'grid grid-cols-1 items-start gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_minmax(0,1.3fr)]'
+          : 'grid grid-cols-1 gap-4 lg:grid-cols-2'}>
           <label className="flex flex-col gap-2">
             <span className="text-xs font-bold uppercase tracking-wider text-blue-200">
               Operación
@@ -417,34 +450,15 @@ export default function FirebaseUploadPanel({
           </label>
 
           {mode === 'replace' ? (
-            <label className="flex flex-col gap-2">
-              <span className="text-xs font-bold uppercase tracking-wider text-blue-200">
-                Catálogo que se reemplazará
-              </span>
-              <select
-                value={replaceTargetId}
-                disabled={isUploading || isLoadingDocs || replaceableDocuments.length === 0}
-                onChange={(event) => changeReplaceTarget(event.target.value)}
-                className="min-h-12 rounded-xl border border-white/10 bg-[#0B0F19] px-4 py-3 text-sm text-white outline-none focus:border-blue-500 disabled:opacity-50"
-                aria-label="Seleccionar el catálogo que se reemplazará"
-              >
-                <option value="">
-                  {isLoadingDocs
-                    ? 'Cargando catálogos…'
-                    : replaceableDocuments.length
-                      ? 'Seleccionar catálogo'
-                      : 'No hay catálogos disponibles'}
-                </option>
-                {replaceableDocuments.map((document) => (
-                  <option key={document.id} value={document.id}>
-                    {document.title} · {document.pageCount || 0} páginas
-                    {document.visibility === 'private' || document.isActive === false
-                      ? ' · borrador'
-                      : ' · publicado'}
-                  </option>
-                ))}
-              </select>
-            </label>
+              <ReplacementPicker
+                documents={documents}
+                categoryNames={categories.filter(item => item.active !== false).map(item => item.name)}
+                categoryFilter={categoryFilter}
+                targetId={replaceDocument?.id || ''}
+                onCategoryChange={changeCategoryFilter}
+                onTargetChange={changeReplaceTarget}
+                disabled={isUploading || isLoadingDocs}
+              />
           ) : (
             <div className="flex items-end">
               <p className="pb-3 text-sm text-gray-300">
@@ -480,7 +494,8 @@ export default function FirebaseUploadPanel({
         ) : null}
       </div>
 
-      <form onSubmit={submit} className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+      <form onSubmit={submit}>
+        <fieldset disabled={mode === 'replace' && !replaceDocument} className="grid min-w-0 grid-cols-1 gap-4 disabled:opacity-60 lg:grid-cols-2">
         <input
           value={title}
           onChange={(event) => setTitle(event.target.value)}
@@ -598,6 +613,7 @@ export default function FirebaseUploadPanel({
             Añadir {1 + additionalPdfs.length} PDF a la cola
           </button>
         </div>
+        </fieldset>
       </form>
       <p className="mt-3 text-xs text-gray-400">Puedes seleccionar varios PDF. Comparten la categoría y la opción de publicación; cada uno genera su propia portada e índice. Añade otros lotes para usar otra categoría. La cola no se conserva si cierras esta página.</p>
       {queue.length > 0 && (

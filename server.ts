@@ -8,6 +8,7 @@ import { promisify } from "util";
 import { pipeline } from "stream/promises";
 import "dotenv/config";
 import { catalogCategories } from "./src/lib/catalogCategories";
+import { canFeatureCatalog } from "./src/lib/featuredCatalog";
 import {
   FALLBACK_CATEGORY_ID,
   FALLBACK_CATEGORY_NAME,
@@ -908,14 +909,15 @@ async function startServer() {
   await loadFromFirestore();
 
   const getDb = () => memoryDb;
-  const saveDb = (data: any) => {
-     memoryDb = data;
+  const saveDb = (data: any, requireSave = false) => {
      try {
        fs.mkdirSync(path.dirname(dbPath), { recursive: true });
        fs.writeFileSync(dbPath, JSON.stringify(data, null, 2));
      } catch (e) {
+       if (requireSave) throw e;
        console.error("Local sync error:", e);
      }
+     memoryDb = data;
   };
 
   if (ensureDefaultCategories(memoryDb)) {
@@ -1429,6 +1431,22 @@ async function startServer() {
       console.error("Error building search index:", e);
       return res.status(500).json({ error: "Failed to build search index", message: e.message });
     }
+  });
+
+  app.get("/api/featured-catalog", (_req, res) => {
+    const db = getDb();
+    const selected = db.documents.find((item: any) => item.id === db.featuredCatalogId && !item.isDeleted);
+    res.json({ documentId: selected && canFeatureCatalog(selected, true) ? selected.id : null });
+  });
+
+  app.put("/api/featured-catalog", requireAdmin, (req, res) => {
+    const db = getDb();
+    const selected = db.documents.find((item: any) => item.id === req.body?.documentId && !item.isDeleted);
+    if (!selected || !canFeatureCatalog(selected, true)) {
+      return res.status(400).json({ error: "Selecciona un catálogo público y sin clave." });
+    }
+    saveDb({ ...db, featuredCatalogId: selected.id }, true);
+    res.json({ documentId: selected.id });
   });
 
   app.get("/api/promotional-banner", (req, res) => {

@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { FileText, Search, Edit, Trash2, RefreshCw, CloudDownload } from 'lucide-react';
+import { FileText, Search, Edit, Trash2, RefreshCw, CloudDownload, Star } from 'lucide-react';
+import { useFeaturedCatalog } from '../hooks/useFeaturedCatalog';
 import { useStore } from '../store/useStore';
 import { useNavigate } from 'react-router-dom';
 import { DocumentDef } from '../lib/mockData';
@@ -87,6 +88,7 @@ export default function AdminDashboard() {
     role,
   } = useStore();
   const [editingDoc, setEditingDoc] = useState<DocumentDef | null>(null);
+  const { featured, preferredId, setFeatured, readError, passwordRequired } = useFeaturedCatalog(documents);
   const [replaceDocId, setReplaceDocId] = useState<string | undefined>(undefined);
   const [searchTerm, setSearchTerm] = useState('');
   const [documentPage, setDocumentPage] = useState(1);
@@ -236,6 +238,9 @@ export default function AdminDashboard() {
           </div>
         </div>
 
+        {readError && <p role="alert" className="px-6 py-3 text-sm text-amber-200">
+          No se pudo comprobar el catálogo principal guardado. Actualiza la página para volver a consultarlo.
+        </p>}
         <div className="overflow-x-auto">
           <table className="w-full text-left text-sm text-gray-300">
             <thead className="text-xs text-gray-500 uppercase bg-[#0B0F19]">
@@ -277,6 +282,12 @@ export default function AdminDashboard() {
                       <img src={doc.coverUrl} alt={doc.title} className="w-10 h-14 object-cover rounded shadow-sm" />
                       <div>
                         <div className="font-medium text-white">{doc.title}</div>
+                        {!readError && featured?.id === doc.id && (
+                          <span className="mt-1 inline-flex items-center gap-1 rounded-md bg-amber-300/10 px-2 py-1 text-xs font-medium text-amber-200">
+                            <Star aria-hidden="true" className="h-3.5 w-3.5 fill-current" />
+                            {preferredId === doc.id ? 'Catálogo principal' : 'Principal automático'}
+                          </span>
+                        )}
                         <div className="text-xs text-blue-300 mt-1">{doc.category} · {doc.publicationOrder && doc.publicationOrder > 0 ? `Orden publicado: ${doc.publicationOrder}` : 'Orden automático por fecha'}</div>
                         <div className="text-xs text-gray-500 mt-0.5 truncate max-w-xs">{doc.description}</div>
                       </div>
@@ -329,6 +340,8 @@ export default function AdminDashboard() {
                       </button>
                        <button 
                          onClick={() => setEditingDoc(doc)}
+                         title="Editar documento"
+                         aria-label={`Editar ${doc.title}`}
                          className="p-1.5 text-gray-400 hover:text-white hover:bg-white/10 rounded"
                        >
                         <Edit className="w-4 h-4" />
@@ -380,7 +393,11 @@ export default function AdminDashboard() {
 
       {editingDoc && (
         <AdminEditModal 
-          document={editingDoc} 
+          document={editingDoc}
+          isFeatured={featured?.id === editingDoc.id && !readError}
+          isPinned={preferredId === editingDoc.id && !readError}
+          passwordRequired={passwordRequired}
+          onFeature={setFeatured}
           onClose={() => setEditingDoc(null)} 
         />
       )}

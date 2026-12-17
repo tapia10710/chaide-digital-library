@@ -5,6 +5,7 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  getDocFromServer,
   getDocs,
   limit,
   onSnapshot,
@@ -16,6 +17,8 @@ import {
 } from 'firebase/firestore';
 import { auth, db } from './firebase';
 import type { DocumentDef } from './mockData';
+import { canFeatureCatalog } from './featuredCatalog';
+import { isDistributorDocument } from './distributorAccess';
 import { createPdfRangeReader, parseFirestorePdfUrl } from './pdfPartialLoading';
 import { readPersistentPdfChunk, savePersistentPdfChunk } from './pdfPersistentChunks';
 import { buildCatalogSearchTokens } from './catalogSearchTokens';
@@ -125,6 +128,33 @@ async function recordAdminAudit(action: string, targetId: string, details: Recor
   } catch (error) {
     console.warn('[Audit] No se pudo registrar la acción administrativa.', error);
   }
+}
+
+const featuredCatalogRef = doc(db, 'settings', 'featured-catalog');
+
+export function subscribeFeaturedCatalog(onChange: (id: string | null) => void, onError: () => void) {
+  return onSnapshot(featuredCatalogRef, { includeMetadataChanges: true }, snapshot => {
+    if (snapshot.metadata.hasPendingWrites) return;
+    const id = snapshot.data()?.documentId;
+    onChange(typeof id === 'string' ? id : null);
+  }, onError);
+}
+
+export async function setFirebaseFeaturedCatalog(documentId: string) {
+  await auth.authStateReady();
+  if (!isFirebaseAdminEmail(auth.currentUser?.email) || !auth.currentUser?.emailVerified) {
+    throw new Error('Vuelve a iniciar sesión como administrador.');
+  }
+  const snapshot = await getDocFromServer(doc(db, 'documents', documentId));
+  const item = snapshot.data() as DocumentDef | undefined;
+  const requiresPassword = isDistributorDocument(item) &&
+    (await getDocFromServer(doc(db, 'settings', 'distributor-access'))).data()?.passwordRequired !== false;
+  if (!item || item.isActive !== true || item.visibility !== 'public' || !canFeatureCatalog(item, requiresPassword)) {
+    throw new Error('Solo puedes elegir un catálogo publicado y sin clave.');
+  }
+  // One shared pointer, never two competing isFeatured flags on separate documents.
+  await setDoc(featuredCatalogRef, { documentId, updatedAt: serverTimestamp() });
+  void recordAdminAudit('catalog.feature', documentId);
 }
 
 export async function fetchFirebaseDocuments(isAdmin = false): Promise<DocumentDef[]> {

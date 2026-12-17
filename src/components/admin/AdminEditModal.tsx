@@ -1,5 +1,6 @@
 import React, { useState, useRef } from 'react';
-import { X, Upload, FileText, Image as ImageIcon } from 'lucide-react';
+import { X, Upload, FileText, Image as ImageIcon, Star } from 'lucide-react';
+import { canFeatureCatalog } from '../../lib/featuredCatalog';
 import { DocumentDef } from '../../lib/mockData';
 import { useStore } from '../../store/useStore';
 import { supportsHighQuality } from '../../lib/catalogQuality';
@@ -7,10 +8,16 @@ import { parsePublicationOrder } from '../../lib/catalogOrder';
 
 interface AdminEditModalProps {
   document: DocumentDef;
+  isFeatured: boolean;
+  isPinned: boolean;
+  passwordRequired: boolean;
+  onFeature: (documentId: string) => Promise<void>;
   onClose: () => void;
 }
 
-export default function AdminEditModal({ document, onClose }: AdminEditModalProps) {
+export default function AdminEditModal({
+  document, isFeatured, isPinned, passwordRequired, onFeature, onClose,
+}: AdminEditModalProps) {
   const [title, setTitle] = useState(document.title);
   const [description, setDescription] = useState(document.description || '');
   const [category, setCategory] = useState(document.category || '');
@@ -26,8 +33,35 @@ export default function AdminEditModal({ document, onClose }: AdminEditModalProp
   const [coverFile, setCoverFile] = useState<File | null>(null);
   const [coverPreview, setCoverPreview] = useState<string>(document.coverUrl);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [pinning, setPinning] = useState(false);
+  const [delayed, setDelayed] = useState(false);
+  const [pinError, setPinError] = useState('');
+  const eligible = canFeatureCatalog(document, passwordRequired) &&
+    canFeatureCatalog({ ...document, category, visibility, isActive }, passwordRequired);
+  const pinned = isPinned && isFeatured;
   const { categories, updateDocument } = useStore();
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  async function handleFeature() {
+    if (!eligible || pinned || pinning || isSubmitting) return;
+    setPinning(true);
+    setDelayed(false);
+    setPinError('');
+    const timer = window.setTimeout(() => setDelayed(true), 10000);
+    try {
+      await onFeature(document.id);
+    } catch (error) {
+      const code = (error as { code?: string })?.code;
+      setPinError(code === 'resource-exhausted'
+        ? 'Firebase alcanzó un límite de uso. No se confirmó el cambio. Inténtalo más tarde.'
+        : code === 'permission-denied'
+          ? 'No tienes permiso para cambiar el catálogo principal. Vuelve a iniciar sesión.'
+          : error instanceof Error && !code ? error.message : 'No se pudo confirmar el cambio. Inténtalo de nuevo.');
+    } finally {
+      window.clearTimeout(timer);
+      setPinning(false);
+    }
+  }
 
   const handleImageChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     if (e.target.files && e.target.files[0]) {
@@ -39,6 +73,7 @@ export default function AdminEditModal({ document, onClose }: AdminEditModalProp
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (pinning || isSubmitting) return;
     setIsSubmitting(true);
     try {
       const formData = new FormData();
@@ -77,6 +112,8 @@ export default function AdminEditModal({ document, onClose }: AdminEditModalProp
       >
         <button 
           onClick={onClose}
+          disabled={pinning && !delayed}
+          aria-label="Cerrar edición"
           className="absolute top-4 right-4 p-2 text-gray-400 hover:text-white hover:bg-white/10 rounded-full transition-colors z-10"
         >
           <X className="w-5 h-5" />
@@ -89,6 +126,29 @@ export default function AdminEditModal({ document, onClose }: AdminEditModalProp
           </h2>
 
           <form onSubmit={handleSubmit} className="space-y-4 text-sm max-h-[70vh] overflow-y-auto custom-scrollbar pr-2">
+            <div>
+              <button
+                type="button"
+                onClick={handleFeature}
+                disabled={pinning || pinned || isSubmitting || !eligible}
+                aria-describedby="feature-hint"
+                className={`flex min-h-11 w-full items-center justify-center gap-2 rounded-lg border px-3 py-2 font-medium transition-colors disabled:cursor-default ${pinned
+                  ? 'border-amber-300/30 bg-amber-300/10 text-amber-200'
+                  : 'border-blue-400/40 bg-blue-500/10 text-blue-200 enabled:hover:bg-blue-500/20 disabled:opacity-60'}`}
+              >
+                <Star aria-hidden="true" className={`h-4 w-4 shrink-0 ${pinned ? 'fill-current' : ''}`} />
+                {pinning ? 'Guardando…' : pinned ? 'Catálogo principal' : 'Definir como catálogo principal'}
+              </button>
+              <p id="feature-hint" role="status" className="mt-1.5 text-xs text-gray-400">
+                {!eligible ? 'Solo puedes fijar documentos publicados, activos y sin clave.'
+                  : pinning && delayed ? 'Todavía no hay confirmación. Puedes cerrar esta ventana y comprobar la estrella en la lista cuando se restablezca la conexión.'
+                  : pinning ? 'Confirmando el cambio de portada…'
+                  : pinned ? 'Este catálogo está fijado en el inicio. Para cambiarlo, elige otro desde Editar.'
+                  : isFeatured ? 'Aparece en el inicio automáticamente. Fíjalo para conservarlo al subir otros catálogos.'
+                  : 'Cambia el inicio de inmediato, sin modificar el PDF ni guardar otros campos.'}
+              </p>
+              {pinError && <p role="alert" className="mt-1.5 text-xs text-red-300">{pinError}</p>}
+            </div>
             {/* Portada / Cover Upload */}
             <div>
               <label className="block text-gray-400 font-medium mb-2">Portada del Documento</label>
@@ -263,13 +323,14 @@ export default function AdminEditModal({ document, onClose }: AdminEditModalProp
               <button
                 type="button"
                 onClick={onClose}
+                disabled={pinning && !delayed}
                 className="px-4 py-2 rounded-lg text-gray-300 hover:text-white hover:bg-white/5 transition-colors font-medium text-sm"
               >
                 Cancelar
               </button>
               <button
                 type="submit"
-                disabled={isSubmitting}
+                disabled={isSubmitting || pinning}
                 className="px-4 py-2 bg-blue-600 hover:bg-blue-500 disabled:opacity-50 disabled:cursor-not-allowed text-white rounded-lg font-medium transition-colors text-sm"
               >
                 {isSubmitting ? 'Guardando...' : 'Guardar Cambios'}

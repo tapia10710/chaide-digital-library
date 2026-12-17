@@ -48,6 +48,9 @@ function splitHeroTitle(title: string) {
 }
 
 function getHeroCategoryLabel(doc: DocumentDef, categories: ReturnType<typeof useStore.getState>['categories']) {
+  const assigned = categories.find(category =>
+    normalizeCatalogText(category.name) === normalizeCatalogText(doc.category || ''));
+  if (assigned) return assigned.name;
   const contentText = normalizeCatalogText([
     doc.title,
     doc.description,
@@ -58,16 +61,14 @@ function getHeroCategoryLabel(doc: DocumentDef, categories: ReturnType<typeof us
   const matchedStaticCategory = catalogCategories.find((category) =>
     category.keywords.some((keyword) => contentText.includes(normalizeCatalogText(keyword)))
   );
-  const editableCategory =
-    categories.find((category) => category.slug === matchedStaticCategory?.slug) ||
-    categories.find((category) => normalizeCatalogText(category.name) === normalizeCatalogText(doc.category || ''));
+  const editableCategory = categories.find((category) => category.slug === matchedStaticCategory?.slug);
 
   return editableCategory?.name || matchedStaticCategory?.label || cleanText(doc.category, 'Catalogo');
 }
 
 function HeroCoverImage({ src, alt }: { src: string; alt: string }) {
-  const [failed, setFailed] = useState(false);
-  if (failed || !src) {
+  const [failedSrc, setFailedSrc] = useState<string | null>(null);
+  if (failedSrc === src || !src) {
     return (
       <div
         className="catalog-cover-image catalog-cover-image--placeholder"
@@ -85,7 +86,7 @@ function HeroCoverImage({ src, alt }: { src: string; alt: string }) {
       src={src}
       alt={alt}
       className="catalog-cover-image"
-      onError={() => setFailed(true)}
+      onError={() => setFailedSrc(src)}
     />
   );
 }
